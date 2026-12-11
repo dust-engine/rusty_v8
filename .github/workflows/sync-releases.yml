@@ -1,0 +1,219 @@
+# Releases this fork after each denoland/rusty_v8 release: the upstream tag
+# with this fork's patch (the commits on PATCH_BRANCH) on top, tagged and
+# released here under the same name, with upstream's asset names. So
+# RUSTY_V8_MIRROR=https://github.com/<this repo>/releases/download works as it
+# does for upstream.
+#
+# Pushing the tag fails with GITHUB_TOKEN when upstream's new commits change
+# .github/workflows (GitHub refuses those pushes without the `workflows`
+# permission). A fine-grained token with Contents and Workflows write access
+# to this repo, saved as the SYNC_TOKEN secret, is used instead when present.
+name: sync releases
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Upstream tag to release (default is upstream's latest release)
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-releases
+
+env:
+  UPSTREAM: denoland/rusty_v8
+  PATCH_BRANCH: c-api-default-visibility
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.find.outputs.tag }}
+    steps:
+      - name: Find an upstream release this fork hasn't released
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          tag="${INPUT_TAG:-$(gh release view -R "$UPSTREAM" --json tagName --jq .tagName)}"
+          if gh release view -R "$GITHUB_REPOSITORY" "$tag" > /dev/null 2>&1; then
+            echo "$tag is already released here."
+          else
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.find.outputs.tag
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Tag the upstream release with the patch on top
+        if: steps.find.outputs.tag
+        env:
+          TAG: ${{ steps.find.outputs.tag }}
+        run: |
+          git fetch --no-tags "https://github.com/$UPSTREAM" \
+            "refs/heads/main:refs/remotes/upstream/main" \
+            "refs/tags/$TAG:refs/remotes/upstream/$TAG"
+          if git rev-parse -q --verify "refs/tags/$TAG" > /dev/null; then
+            if [ "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$(git rev-parse "refs/remotes/upstream/$TAG^{commit}")" ]; then
+              echo "::error::$TAG here is upstream's tag, without the patch. Delete it to release $TAG."
+              exit 1
+            fi
+            echo "$TAG is already tagged here; building it."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --detach "refs/remotes/upstream/$TAG"
+          base=$(git merge-base refs/remotes/upstream/main "origin/$PATCH_BRANCH")
+          git cherry-pick "$base..origin/$PATCH_BRANCH"
+          git tag "$TAG"
+          git push origin "refs/tags/$TAG"
+
+  build:
+    needs: tag
+    if: needs.tag.outputs.tag
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 360
+    strategy:
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+    env:
+      V8_FROM_SOURCE: true
+      LIB_FILE: ${{ contains(matrix.target, 'windows') && 'rusty_v8.lib' || 'librusty_v8.a' }}
+      LIB_GZ: ${{ contains(matrix.target, 'windows') && format('rusty_v8_release_{0}.lib.gz', matrix.target) || format('librusty_v8_release_{0}.a.gz', matrix.target) }}
+    # The setup below follows upstream's ci.yml.
+    steps:
+      - run: git config --global core.symlinks true
+
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.tag.outputs.tag }}
+          fetch-depth: 10
+
+      - name: Clone submodules
+        shell: bash
+        run: ./tools/clone_submodules.sh
+
+      - name: Download tools/win
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          # The revision this release's ci.yml pins.
+          url=$(grep -o 'https://chromium.googlesource.com/chromium/src/tools/win/+archive/[0-9a-f]*\.tar\.gz' .github/workflows/ci.yml)
+          mkdir -p tools/win
+          curl -fL --retry 5 --retry-delay 10 --retry-all-errors -o tools-win.tar.gz "$url"
+          tar -xzf tools-win.tar.gz -C tools/win
+          rm tools-win.tar.gz
+
+      - uses: dsherret/rust-toolchain-file@v1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: 3.11.x
+          architecture: x64
+
+      - name: Install Clang (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          echo "deb http://apt.llvm.org/jammy/ llvm-toolchain-jammy-21 main" | sudo dd of=/etc/apt/sources.list.d/llvm-toolchain-jammy-21.list
+          curl https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor | sudo dd of=/etc/apt/trusted.gpg.d/llvm-snapshot.gpg
+          sudo apt-get update
+          sudo apt-get -qq remove 'clang-*'
+          sudo apt-get install lld-21 clang-21 libclang-21-dev -y
+          echo "LIBCLANG_PATH=/usr/lib/llvm-21/lib" >> $GITHUB_ENV
+
+      - name: Install Clang (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install llvm@21
+          echo "LIBCLANG_PATH=$(brew --prefix llvm@21)/lib" >> $GITHUB_ENV
+
+      - run: git submodule status --recursive > git_submodule_status.txt
+
+      - uses: actions/cache@v4
+        with:
+          path: |-
+            target/sccache
+            target/*/.*
+            target/*/build
+            target/*/deps
+          key: sync-releases-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'build.rs', 'git_submodule_status.txt') }}
+          restore-keys: sync-releases-${{ matrix.target }}-
+
+      - name: Install and start sccache
+        shell: pwsh
+        env:
+          SCCACHE_DIR: ${{ github.workspace }}/target/sccache
+          SCCACHE_CACHE_SIZE: 256M
+          SCCACHE_IDLE_TIMEOUT: 0
+        run: |
+          $version = "v0.8.2"
+          $platform =
+            @{ "aarch64-apple-darwin"     = "aarch64-apple-darwin"
+               "x86_64-unknown-linux-gnu" = "x86_64-unknown-linux-musl"
+               "x86_64-pc-windows-msvc"   = "x86_64-pc-windows-msvc"
+             }['${{ matrix.target }}']
+          $basename = "sccache-$version-$platform"
+          $url = "https://github.com/mozilla/sccache/releases/download/$version/$basename.tar.gz"
+          cd ~
+          curl -LO $url
+          tar -xzvf "$basename.tar.gz"
+          . $basename/sccache --start-server
+          echo "$(pwd)/$basename" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build
+        env:
+          SCCACHE_IDLE_TIMEOUT: 0
+        run: cargo build -v --locked --release --target ${{ matrix.target }}
+
+      - name: Package
+        shell: bash
+        run: |
+          mkdir assets
+          gzip -9c target/${{ matrix.target }}/release/gn_out/obj/$LIB_FILE > assets/$LIB_GZ
+          cp target/${{ matrix.target }}/release/gn_out/src_binding.rs assets/src_binding_release_${{ matrix.target }}.rs
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: assets/*
+
+  release:
+    needs: [tag, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.tag.outputs.tag }}
+        run: |
+          cd assets
+          {
+            echo "[$UPSTREAM $TAG](https://github.com/$UPSTREAM/releases/tag/$TAG) with this fork's \`$PATCH_BRANCH\` patch on top."
+            echo
+            echo '```'
+            sha256sum *
+            echo '```'
+          } > ../notes.md
+          gh release create "$TAG" * -R "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes-file ../notes.md
