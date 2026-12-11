@@ -10,6 +10,11 @@
 #include "v8/third_party/inspector_protocol/crdtp/json.h"
 #include "v8/third_party/inspector_protocol/crdtp/parser_handler.h"
 
+// Everything below gets default visibility so that these symbols may be found
+// by a dynamic linker. Keep #includes above this line, and make file-local
+// helpers static.
+#pragma GCC visibility push(default)
+
 using namespace support;
 using namespace v8_crdtp;
 
@@ -382,3 +387,5 @@ void crdtp__UberDispatcher__WireBackend(
 }
 
 }  // extern "C"
+
+#pragma GCC visibility pop
