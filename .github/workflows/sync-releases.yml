@@ -85,6 +85,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 360
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: macos-15
@@ -115,7 +116,7 @@ jobs:
         shell: bash
         run: |
           # The revision this release's ci.yml pins.
-          url=$(grep -o 'https://chromium.googlesource.com/chromium/src/tools/win/+archive/[0-9a-f]*\.tar\.gz' .github/workflows/ci.yml)
+          url=$(grep -m1 -o 'https://chromium.googlesource.com/chromium/src/tools/win/+archive/[0-9a-f]*\.tar\.gz' .github/workflows/ci.yml)
           mkdir -p tools/win
           curl -fL --retry 5 --retry-delay 10 --retry-all-errors -o tools-win.tar.gz "$url"
           tar -xzf tools-win.tar.gz -C tools/win
