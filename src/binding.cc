@@ -17,6 +17,7 @@
 #include "cppgc/platform.h"
 #include "libplatform/libplatform.h"
 #include "support.h"
+#include "third_party/simdutf/simdutf.h"
 #include "unicode/locid.h"
 #include "unicode/timezone.h"
 #include "unicode/unistr.h"
@@ -36,6 +37,11 @@
 #include "v8/src/heap/base-page.h"
 #include "v8/src/heap/memory-chunk-inl.h"
 #include "v8/src/libplatform/default-platform.h"
+
+// Everything below gets default visibility so that these symbols may be found
+// by a dynamic linker. Keep #includes above this line, and make file-local
+// helpers static.
+#pragma GCC visibility push(default)
 
 using namespace support;
 
@@ -2159,9 +2165,8 @@ struct ArrayIterateCallbackData {
   void* data;
 };
 
-v8::Array::CallbackResult array_iterate_trampoline(uint32_t index,
-                                                   v8::Local<v8::Value> element,
-                                                   void* data) {
+static v8::Array::CallbackResult array_iterate_trampoline(
+    uint32_t index, v8::Local<v8::Value> element, void* data) {
   auto* wrapped = static_cast<ArrayIterateCallbackData*>(data);
   return wrapped->callback(index, local_to_ptr(element), wrapped->data);
 }
@@ -2498,10 +2503,10 @@ struct InternalFieldData {
   uint32_t data;
 };
 
-std::vector<InternalFieldData*> deserialized_data;
+static std::vector<InternalFieldData*> deserialized_data;
 
-void DeserializeInternalFields(v8::Local<v8::Object> holder, int index,
-                               v8::StartupData payload, void* data) {
+static void DeserializeInternalFields(v8::Local<v8::Object> holder, int index,
+                                      v8::StartupData payload, void* data) {
   assert(data == nullptr);
   if (payload.raw_size == 0) {
     holder->SetAlignedPointerInInternalField(index, nullptr,
@@ -3570,8 +3575,8 @@ v8::Isolate* v8__SnapshotCreator__GetIsolate(const v8::SnapshotCreator& self) {
   return self_ptr->GetIsolate();
 }
 
-v8::StartupData SerializeInternalFields(v8::Local<v8::Object> holder, int index,
-                                        void* data) {
+static v8::StartupData SerializeInternalFields(v8::Local<v8::Object> holder,
+                                               int index, void* data) {
   assert(data == nullptr);
   InternalFieldData* embedder_field = static_cast<InternalFieldData*>(
       holder->GetAlignedPointerFromInternalField(
@@ -5400,8 +5405,6 @@ RustObj* cppgc__WeakPersistent__Get(cppgc::WeakPersistent<RustObj>* self) {
 // simdutf bindings
 // =============================================================================
 
-#include "third_party/simdutf/simdutf.h"
-
 struct simdutf__result {
   int error;
   size_t count;
@@ -5641,3 +5644,5 @@ size_t simdutf__binary_to_base64(const char* input, size_t length, char* output,
 }
 
 }  // extern "C"
+
+#pragma GCC visibility pop
